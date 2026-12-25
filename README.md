@@ -10,9 +10,9 @@ A small HTTP/1.1 web server in C++, written from scratch on raw sockets. It serv
 
 - **Methods:** `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `OPTIONS`, `TRACE`
 - **Languages:** `GET /index.html?lang=he|en|fr` serves `index_he.html` etc., and falls back to the default page if that version doesn't exist
-- **Many clients, one thread:** up to 59 clients at a time (60 sockets, one of them listens), no threads, no blocking calls
+- **Many clients, one thread:** up to 59 clients at a time (60 sockets, one of them listens), no threads, no blocking socket calls
 - **Keep-alive and pipelining:** several requests on one connection are answered in order
-- **Idle timeout:** a connection that sends nothing for 2 minutes is closed
+- **Idle timeout:** a connection with no traffic in either direction for 2 minutes is closed
 - **File size limit:** files up to 32 MB. The server holds the whole file in memory, so `GET` and `HEAD` of a bigger one answer 500 without reading it, and so does `PUT` over one (`DELETE` it first)
 - `POST` prints the body to the server console. `PUT` creates or overwrites a file, `DELETE` removes it
 
@@ -62,10 +62,10 @@ Every connection has its own state (receive buffer, pending response, last activ
 python3 tests/test_server.py      # 27 passed, 0 failed
 ```
 
-`tests/test_edge_cases.py` starts its own server (stop the one above first) and makes 53 checks in about 50 seconds: things a normal client rarely does, and small mistakes that were put into the server on purpose to see if a test notices:
+`tests/test_edge_cases.py` starts its own server (stop the one above first) and makes 55 checks in about 50 seconds: things a normal client rarely does, and small mistakes that were put into the server on purpose to see if a test notices. Three of them read `/proc`, so they are skipped on macOS:
 
 ```
-python3 tests/test_edge_cases.py ./webserver      # 53 passed, 0 failed
+python3 tests/test_edge_cases.py ./webserver      # 55 passed, 0 failed
 ```
 
 `docs/` has Wireshark captures of the GET and POST exchanges from the original submission.
@@ -85,7 +85,7 @@ The first commit is the code as submitted. Going back to it, I fixed:
 - **Memory that never came back.** Each connection slot kept the memory of its biggest response, so 59 clients who fetched a 32 MB file left the server holding 1.9 GB after they had gone. It is now freed as soon as the response is sent.
 - **Two lengths.** With two `Content-Length` headers the last one won, so the rest of the body ran as the next request. Now 400.
 - **100% CPU.** With a full receive buffer and a client that didn't read, `select()` returned at once, forever. A client is now watched only while its buffer has room.
-- **Smaller ones.** HTTP/1.0 connections stayed open, `Content-Length: abc` counted as 0, `GET` on a folder returned an empty 200, and `DELETE` could remove an empty folder.
+- **Smaller ones.** HTTP/1.0 connections stayed open, `Content-Length: abc` counted as 0, `GET` on a folder returned an empty 200, and `DELETE` could remove an empty folder. A named pipe in the served folder stopped the server for everyone; now it answers 404.
 - **Cross-platform build.** The code used Winsock only. A small compatibility layer lets the same file build with POSIX sockets on macOS and Linux.
 
 ## What I'd improve

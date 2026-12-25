@@ -253,6 +253,14 @@ try:
             check(f"memory is given back after big answers, connections still {name} ({used} MB)", used < 60)
             for c in readers:
                 c.close()
+    else:
+        print("SKIP  3 checks of CPU and memory: they read /proc, which only Linux has")
+
+    # A named pipe in the folder: opening one waits for a program at its other end, and every client waits too
+    os.mkfifo(os.path.join(root, "pipe"))
+    check("GET on a named pipe -> 404", ask("GET /pipe")[0] == 404)
+    check("PUT on a named pipe -> 500, and the server goes on",
+          ask("PUT /pipe", "Content-Length: 2", body=b"hi")[0] == 500 and ask("GET /")[0] == 200)
 
     server.kill()
     server.wait()

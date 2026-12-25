@@ -107,14 +107,15 @@ bool setNonBlocking(SOCKET s)
 #endif
 }
 
-// On Linux a folder opens like a file and remove() deletes it when empty, so check first
-bool isDirectory(const string& path)
+// True for a folder, a named pipe or a device. On Linux and macOS a folder opens like a file and remove()
+// deletes it when empty, and opening a pipe can wait forever, so check first.
+bool isSpecialFile(const string& path)
 {
 #ifdef _WIN32
-    return false;   // Windows refuses both by itself
+    return false;   // Windows refuses to open or remove a folder by itself
 #else
     struct stat info;
-    return stat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode);
+    return stat(path.c_str(), &info) == 0 && !S_ISREG(info.st_mode);
 #endif
 }
 
@@ -123,7 +124,7 @@ bool isDirectory(const string& path)
 bool readFile(const string& path, string& content, bool& tooBig)
 {
     tooBig = false;
-    if (isDirectory(path)) return false;
+    if (isSpecialFile(path)) return false;
     ifstream f(path.c_str(), ios::binary);
     if (!f.is_open()) return false;
     f.seekg(0, ios::end);
@@ -476,7 +477,7 @@ void handleHttpRequest(int index)
             bool isNew = stat(filePath.c_str(), &info) != 0;
 
             ofstream f;
-            if (!tooBig) f.open(filePath.c_str(), ios::binary);   // opening empties the file
+            if (!tooBig && !isSpecialFile(filePath)) f.open(filePath.c_str(), ios::binary);   // opening empties the file
             if (tooBig)   // we couldn't put it back if the write failed
             {
                 response = buildResponse(500, "Internal Server Error", "text/plain",
@@ -506,7 +507,7 @@ void handleHttpRequest(int index)
     else if (method == "DELETE")
     {
         string filePath = toFilePath(path);
-        if (!isDirectory(filePath) && remove(filePath.c_str()) == 0)
+        if (!isSpecialFile(filePath) && remove(filePath.c_str()) == 0)
             response = buildResponse(200, "OK", "text/plain", "File deleted", false, true, keepAlive);
         else
             response = buildResponse(404, "Not Found", "text/plain", "File not found", false, true, keepAlive);
