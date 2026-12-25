@@ -101,6 +101,50 @@ try:
     check("DELETE on a folder does not remove it",
           status(reply) == 404 and os.path.isdir(os.path.join(root, "folder")))
 
+    # Small mistakes were put into the server on purpose, one at a time. The checks above and in test_server.py
+    # missed the ones below.
+    def ask(line, *headers, body=b""):
+        """One request on its own connection: (status, headers, body)."""
+        raw = "\r\n".join([line + " HTTP/1.1", "Host: x", *headers, "Connection: close", "", ""]).encode() + body
+        head, _, rest = talk(raw)[0].partition(b"\r\n\r\n")
+        return status(head), head.decode(), rest
+
+    for name, text in (("page.v2.html", "default"), ("page.v2_he.html", "hebrew"), ("photo.jpeg", ""), ("OLD.HTML", ""),
+                       ("v1.0/readme", "default"), ("v1.0/readme_he", "hebrew")):
+        os.makedirs(os.path.dirname(os.path.join(root, name)), exist_ok=True)
+        with open(os.path.join(root, name), "w") as f:
+            f.write(text)
+    check("'..' is refused deep in a path too", ask("GET /folder/../../x")[0] == 400)
+    check("lang works as the second parameter", ask("GET /page.v2.html?x=1&lang=he")[2] == b"hebrew")
+    check("the query starts at the first '?'", ask("GET /index.html?next=/a?b")[0] == 200)
+    check("a dot in a folder name doesn't hide the language file", ask("GET /v1.0/readme?lang=he")[2] == b"hebrew")
+    check(".jpeg is an image", "Content-Type: image/jpeg" in ask("GET /photo.jpeg")[1])
+    check("extensions in capital letters work", "Content-Type: text/html" in ask("GET /OLD.HTML")[1])
+    check("& and quotes are escaped", b"&amp;lt; &quot;" in ask("POST /", "Content-Length: 6", body=b'&lt; "')[2])
+    check("the POST page says it is UTF-8", "charset=utf-8" in ask("POST /", "Content-Length: 2", body=b"hi")[1])
+    check("a tab before a header value is fine", ask("POST /", "Content-Length:\t5", body=b"hello")[0] == 200)
+    for line, header in (("HEAD /../x", "A: b"), ("HEAD /", "Content-Length: abc"), ("HEAD /", "Content-Length: 99999"),
+                         ("HEAD /", "Transfer-Encoding: chunked")):
+        code, _, rest = ask(line, header)
+        check(f"a HEAD error has no body ({line}, {header})", code >= 400 and rest == b"")
+    trace = b"TRACE / HTTP/1.1\r\nHost: x\r\n\r\n"
+    check("TRACE sends back the exact request", talk(trace)[0].endswith(b"\r\n\r\n" + trace))
+    reply, closed = talk(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: Close\r\n\r\n")
+    check("'Connection: Close' in capitals closes, and the answer says so", closed and b"Connection: close" in reply)
+    check("headers that never end -> 431", status(talk(b"GET / HTTP/1.1\r\nA: " + b"x" * 70_000)[0]) == 431)
+    head = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n"
+    for total, wanted in ((65_535, 200), (65_536, 413)):   # the server's buffer holds 65,535 bytes
+        size = total - len(head % 10_000)
+        check(f"a request of {total} bytes -> {wanted}", status(talk(head % size + b"y" * size)[0]) == wanted)
+
+    rude = socket.create_connection(("127.0.0.1", 8080))
+    rude.sendall(b"GET /big.bin HTTP/1.1\r\nHost: x\r\n\r\n")
+    rude.shutdown(socket.SHUT_WR)
+    time.sleep(0.3)
+    rude.close()   # leaves without reading the answer
+    time.sleep(0.3)
+    check("a client that leaves in the middle doesn't stop the server", server.poll() is None and ask("GET /")[0] == 200)
+
     # tests/test_server.py sends only the headers. Here the client really uploads the 3 MB.
     upload = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3000000\r\n\r\n" + b"x" * 3_000_000
     got = sum(status(talk(upload)[0]) == 413 for _ in range(5))
@@ -131,6 +175,10 @@ try:
     server = start(preexec_fn=small_files_only)
     reply, _ = talk(b"PUT /large.txt HTTP/1.1\r\nHost: x\r\nContent-Length: 30000\r\n\r\n" + b"x" * 30_000)
     check("a PUT that can't be written in full -> 500", status(reply) == 500)
+    check("and no half file is left", not os.path.exists(os.path.join(root, "large.txt")))
+    reply, _ = talk(b"PUT /keep.html HTTP/1.1\r\nHost: x\r\nContent-Length: 30000\r\n\r\n" + b"x" * 30_000)
+    with open(os.path.join(root, "keep.html")) as f:
+        check("a failed PUT over an old file brings the old text back", status(reply) == 500 and f.read() == "keep me")
 
     # Clients that got their last answer but are slow to close must not keep new ones out
     clients, served = [], 0

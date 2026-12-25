@@ -132,9 +132,16 @@ bool endsWith(const string& s, const string& suffix)
     return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-// Guess Content-Type from file extension
-string getContentType(const string& path)
+string toLower(string s)
 {
+    transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)tolower(c); });
+    return s;
+}
+
+// Guess Content-Type from file extension
+string getContentType(const string& fileName)
+{
+    string path = toLower(fileName);   // PAGE.HTML is a page too
     if (endsWith(path, ".html") || endsWith(path, ".htm")) return "text/html; charset=utf-8";
     if (endsWith(path, ".txt"))  return "text/plain; charset=utf-8";
     if (endsWith(path, ".jpg") || endsWith(path, ".jpeg")) return "image/jpeg";
@@ -142,12 +149,6 @@ string getContentType(const string& path)
     if (endsWith(path, ".css"))  return "text/css";
     if (endsWith(path, ".js"))   return "application/javascript";
     return "application/octet-stream";
-}
-
-string toLower(string s)
-{
-    transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)tolower(c); });
-    return s;
 }
 
 string trim(const string& s)
@@ -314,11 +315,13 @@ void handleHttpRequest(int index)
         }
     }
 
+    bool isHead = (method == "HEAD");   // the answer to HEAD never has a body, also when it is an error
+
     // Chunked bodies aren't supported. Ignoring the header made a chunked PUT empty the file and answer 200.
     if (headers.count("transfer-encoding"))
     {
         queueResponse(index, buildResponse(501, "Not Implemented", "text/plain",
-                                           "Transfer-Encoding not supported", false, true, false), true);
+                                           "Transfer-Encoding not supported", false, !isHead, false), true);
         sockets[index].recvLen = 0;
         return;
     }
@@ -332,7 +335,7 @@ void handleHttpRequest(int index)
         if (twoLengths || value.empty() || value.find_first_not_of("0123456789") != string::npos)
         {
             queueResponse(index, buildResponse(400, "Bad Request", "text/plain",
-                                               "Invalid Content-Length", false, true, false), true);
+                                               "Invalid Content-Length", false, !isHead, false), true);
             sockets[index].recvLen = 0;
             return;
         }
@@ -341,7 +344,7 @@ void handleHttpRequest(int index)
     if (contentLength < 0 || headerEnd + 4 + contentLength > (size_t)BUFFER_SIZE - 1)
     {
         queueResponse(index, buildResponse(413, "Payload Too Large", "text/plain",
-                                           "Request body too large", false, true, false), true);
+                                           "Request body too large", false, !isHead, false), true);
         sockets[index].recvLen = 0;
         return;
     }
@@ -377,13 +380,11 @@ void handleHttpRequest(int index)
     else if (!isSafePath(path))
     {
         response = buildResponse(400, "Bad Request", "text/plain", "Invalid path",
-                                 false, method != "HEAD", keepAlive);
+                                 false, !isHead, keepAlive);
     }
     // ── GET / HEAD ───────────────────────────────────────────────────────────
     else if (method == "GET" || method == "HEAD")
     {
-        bool isHead = (method == "HEAD");
-
         // Default file
         if (path == "/") path = "/index.html";
 
@@ -399,6 +400,7 @@ void handleHttpRequest(int index)
             if (lang == "he" || lang == "en" || lang == "fr")
             {
                 size_t dot = path.rfind('.');
+                if (dot != string::npos && dot < path.rfind('/')) dot = string::npos;   // the dot of a folder: /v1.0/readme
                 string localized = (dot != string::npos)
                     ? path.substr(0, dot) + "_" + lang + path.substr(dot)
                     : path + "_" + lang;
@@ -415,7 +417,7 @@ void handleHttpRequest(int index)
         if (!found)
         {
             string errBody = "<html><body><h1>404 Not Found</h1></body></html>";
-            response = buildResponse(404, "Not Found", "text/html", errBody, false, !isHead, keepAlive);
+            response = buildResponse(404, "Not Found", "text/html; charset=utf-8", errBody, false, !isHead, keepAlive);
         }
         else
         {
@@ -429,7 +431,7 @@ void handleHttpRequest(int index)
         // Print received strings/phrases to console
         cout << "POST body received: " << body << endl;
         string respBody = "<html><body><h1>POST received</h1><p>" + htmlEscape(body) + "</p></body></html>";
-        response = buildResponse(200, "OK", "text/html", respBody, false, true, keepAlive);
+        response = buildResponse(200, "OK", "text/html; charset=utf-8", respBody, false, true, keepAlive);
     }
     // ── PUT ──────────────────────────────────────────────────────────────────
     else if (method == "PUT")
@@ -443,6 +445,8 @@ void handleHttpRequest(int index)
             string filePath = toFilePath(path);
             string existing;
             bool existed = readFile(filePath, existing);
+            struct stat info;
+            bool isNew = stat(filePath.c_str(), &info) != 0;
 
             ofstream f(filePath.c_str(), ios::binary);
             if (!f.is_open())
@@ -453,8 +457,12 @@ void handleHttpRequest(int index)
             {
                 f.write(body.c_str(), body.size());
                 f.close();
-                if (!f)   // a full disk, for example
+                if (!f)   // a full disk, for example: put the old text back, or remove the half file
+                {
+                    if (existed) ofstream(filePath.c_str(), ios::binary) << existing;
+                    else if (isNew) remove(filePath.c_str());
                     response = buildResponse(500, "Internal Server Error", "text/plain", "Could not write file", false, true, keepAlive);
+                }
                 else response = existed
                     ? buildResponse(200, "OK", "text/plain", "File updated", false, true, keepAlive)
                     : buildResponse(201, "Created", "text/plain", "File created", false, true, keepAlive);
