@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 
 #ifdef _WIN32
     #define WIN32_LEAN_AND_MEAN
@@ -444,7 +445,9 @@ void handleHttpRequest(int index)
             string existing;
             bool existed = readFile(filePath, existing);
 
-            ofstream f(filePath.c_str(), ios::binary);
+            // Write a new file beside the old one and swap at the end, so a failed upload keeps the old file
+            string tempPath = filePath + ".uploading";
+            ofstream f(tempPath.c_str(), ios::binary);
             if (!f.is_open())
             {
                 response = buildResponse(500, "Internal Server Error", "text/plain", "Could not write file", false, true, keepAlive);
@@ -453,8 +456,13 @@ void handleHttpRequest(int index)
             {
                 f.write(body.c_str(), body.size());
                 f.close();
-                if (!f)   // a full disk, for example
+                error_code error;
+                if (f) filesystem::rename(tempPath, filePath, error);
+                if (!f || error)   // a full disk, for example
+                {
+                    remove(tempPath.c_str());
                     response = buildResponse(500, "Internal Server Error", "text/plain", "Could not write file", false, true, keepAlive);
+                }
                 else response = existed
                     ? buildResponse(200, "OK", "text/plain", "File updated", false, true, keepAlive)
                     : buildResponse(201, "Created", "text/plain", "File created", false, true, keepAlive);
@@ -562,6 +570,14 @@ void acceptConnection(int index)
 
     if (!setNonBlocking(msgSocket))
         cout << "Error making socket non-blocking: " << WSAGetLastError() << endl;
+
+    // All slots taken: give up one that only waits for a finished client to close
+    for (int i = 0; i < MAX_SOCKETS && socketsCount == MAX_SOCKETS; i++)
+    {
+        if (sockets[i].recv != DRAIN) continue;
+        closesocket(sockets[i].id);
+        removeSocket(i);
+    }
 
     if (!addSocket(msgSocket, RECEIVE))
     {
