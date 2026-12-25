@@ -24,6 +24,7 @@
         #pragma comment(lib, "Ws2_32.lib")
     #endif
     typedef int socklen_t;
+    const int SHUT_WR = SD_SEND;
     const char PATH_SEP = '\\';
 #else
     #include <sys/socket.h>
@@ -34,6 +35,7 @@
     #include <fcntl.h>
     #include <errno.h>
     #include <signal.h>
+    #include <sys/stat.h>
     typedef int SOCKET;
     const SOCKET INVALID_SOCKET = -1;
     const int SOCKET_ERROR = -1;
@@ -50,6 +52,7 @@ const int HTTP_PORT     = 8080;
 const int MAX_SOCKETS   = 60;
 const int BUFFER_SIZE   = 64 * 1024;  // largest request (headers + body) we accept
 const int TIMEOUT_SEC   = 120;        // close idle connections after 2 minutes
+const int DRAIN_SEC     = 5;          // after the last response, how long to wait for the client to close
 string rootDir          = "www";      // folder the files are served from (argv[1] overrides)
 
 // Socket states
@@ -58,6 +61,7 @@ const int LISTEN  = 1;
 const int RECEIVE = 2;
 const int SEND    = 3;
 const int IDLE    = 4;
+const int DRAIN   = 5;   // last response sent: throw away what still arrives until the client closes
 
 // ─── SocketState ──────────────────────────────────────────────────────────────
 struct SocketState
@@ -70,6 +74,7 @@ struct SocketState
     string  sendBuffer;                 // grows to fit any response
     size_t  sendOffset;
     bool    closeAfterSend;
+    bool    peerDone;                   // the client finished sending, but may still be reading
     time_t  lastActivity;
 };
 
@@ -81,6 +86,7 @@ bool addSocket(SOCKET id, int what);
 void removeSocket(int index);
 void acceptConnection(int index);
 void receiveMessage(int index);
+void drainMessage(int index);
 void sendMessage(int index);
 void handleHttpRequest(int index);
 void checkTimeouts();
@@ -98,9 +104,21 @@ bool setNonBlocking(SOCKET s)
 #endif
 }
 
+// On Linux a folder opens like a file and remove() deletes it when empty, so check first
+bool isDirectory(const string& path)
+{
+#ifdef _WIN32
+    return false;   // Windows refuses both by itself
+#else
+    struct stat info;
+    return stat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode);
+#endif
+}
+
 // Read a whole file. Returns false if it can't be opened (an empty file is fine).
 bool readFile(const string& path, string& content)
 {
+    if (isDirectory(path)) return false;
     ifstream f(path.c_str(), ios::binary);
     if (!f.is_open()) return false;
     ostringstream ss;
@@ -214,10 +232,10 @@ map<string,string> parseQueryString(const string& qs)
 // Parse the request line  "GET /path?qs HTTP/1.1"
 // Returns false if malformed
 bool parseRequestLine(const string& line,
-                      string& method, string& path, string& queryString)
+                      string& method, string& path, string& queryString, string& version)
 {
     istringstream ss(line);
-    string url, version;
+    string url;
     if (!(ss >> method >> url >> version)) return false;
 
     size_t qpos = url.find('?');
@@ -267,8 +285,8 @@ void handleHttpRequest(int index)
     size_t firstLineEnd = raw.find("\r\n");
     string requestLine  = raw.substr(0, firstLineEnd);
 
-    string method, path, queryString;
-    if (!parseRequestLine(requestLine, method, path, queryString))
+    string method, path, queryString, version;
+    if (!parseRequestLine(requestLine, method, path, queryString, version))
     {
         queueResponse(index, buildResponse(400, "Bad Request", "text/plain", "400 Bad Request", false, true, false), true);
         sockets[index].recvLen = 0;
@@ -277,6 +295,7 @@ void handleHttpRequest(int index)
 
     // Parse headers into a map. Header names are case-insensitive, so keys are lowercased.
     map<string,string> headers;
+    bool twoLengths = false;
     if (headerEnd > firstLineEnd)
     {
         string headerBlock = raw.substr(firstLineEnd + 2, headerEnd - firstLineEnd - 2);
@@ -287,15 +306,38 @@ void handleHttpRequest(int index)
             if (!hline.empty() && hline.back() == '\r') hline.pop_back();
             size_t colon = hline.find(':');
             if (colon != string::npos)
-                headers[toLower(trim(hline.substr(0, colon)))] = trim(hline.substr(colon + 1));
+            {
+                string name = toLower(trim(hline.substr(0, colon)));
+                if (name == "content-length" && headers.count(name)) twoLengths = true;
+                headers[name] = trim(hline.substr(colon + 1));
+            }
         }
+    }
+
+    // Chunked bodies aren't supported. Ignoring the header made a chunked PUT empty the file and answer 200.
+    if (headers.count("transfer-encoding"))
+    {
+        queueResponse(index, buildResponse(501, "Not Implemented", "text/plain",
+                                           "Transfer-Encoding not supported", false, true, false), true);
+        sockets[index].recvLen = 0;
+        return;
     }
 
     // Body (for POST/PUT)
     string body = "";
     long contentLength = 0;
     if (headers.count("content-length"))
-        contentLength = atol(headers["content-length"].c_str());
+    {
+        const string& value = headers["content-length"];
+        if (twoLengths || value.empty() || value.find_first_not_of("0123456789") != string::npos)
+        {
+            queueResponse(index, buildResponse(400, "Bad Request", "text/plain",
+                                               "Invalid Content-Length", false, true, false), true);
+            sockets[index].recvLen = 0;
+            return;
+        }
+        contentLength = atol(value.c_str());
+    }
     if (contentLength < 0 || headerEnd + 4 + contentLength > (size_t)BUFFER_SIZE - 1)
     {
         queueResponse(index, buildResponse(413, "Payload Too Large", "text/plain",
@@ -314,7 +356,9 @@ void handleHttpRequest(int index)
     if (!queryString.empty()) cout << "?" << queryString;
     cout << endl;
 
-    bool keepAlive = toLower(headers["connection"]) != "close";
+    // HTTP/1.1 keeps the connection open unless told to close; HTTP/1.0 is the other way around
+    string connection = toLower(headers["connection"]);
+    bool keepAlive = (version == "HTTP/1.0") ? connection == "keep-alive" : connection != "close";
     string response;
 
     // ── OPTIONS ──────────────────────────────────────────────────────────────
@@ -409,7 +453,9 @@ void handleHttpRequest(int index)
             {
                 f.write(body.c_str(), body.size());
                 f.close();
-                response = existed
+                if (!f)   // a full disk, for example
+                    response = buildResponse(500, "Internal Server Error", "text/plain", "Could not write file", false, true, keepAlive);
+                else response = existed
                     ? buildResponse(200, "OK", "text/plain", "File updated", false, true, keepAlive)
                     : buildResponse(201, "Created", "text/plain", "File created", false, true, keepAlive);
             }
@@ -418,7 +464,8 @@ void handleHttpRequest(int index)
     // ── DELETE ───────────────────────────────────────────────────────────────
     else if (method == "DELETE")
     {
-        if (remove(toFilePath(path).c_str()) == 0)
+        string filePath = toFilePath(path);
+        if (!isDirectory(filePath) && remove(filePath.c_str()) == 0)
             response = buildResponse(200, "OK", "text/plain", "File deleted", false, true, keepAlive);
         else
             response = buildResponse(404, "Not Found", "text/plain", "File not found", false, true, keepAlive);
@@ -452,9 +499,10 @@ void checkTimeouts()
     time_t now = time(NULL);
     for (int i = 0; i < MAX_SOCKETS; i++)
     {
-        if (sockets[i].recv == RECEIVE)
+        if (sockets[i].recv == RECEIVE || sockets[i].recv == DRAIN)
         {
-            if (difftime(now, sockets[i].lastActivity) > TIMEOUT_SEC)
+            int limit = (sockets[i].recv == DRAIN) ? DRAIN_SEC : TIMEOUT_SEC;
+            if (difftime(now, sockets[i].lastActivity) > limit)
             {
                 cout << "Closing idle connection (socket " << i << ")" << endl;
                 closesocket(sockets[i].id);
@@ -478,6 +526,7 @@ bool addSocket(SOCKET id, int what)
             sockets[i].sendBuffer.clear();
             sockets[i].sendOffset     = 0;
             sockets[i].closeAfterSend = false;
+            sockets[i].peerDone       = false;
             sockets[i].lastActivity   = time(NULL);
             socketsCount++;
             return true;
@@ -514,11 +563,30 @@ void acceptConnection(int index)
     if (!setNonBlocking(msgSocket))
         cout << "Error making socket non-blocking: " << WSAGetLastError() << endl;
 
+    // All slots taken: give up one that only waits for a finished client to close
+    for (int i = 0; i < MAX_SOCKETS && socketsCount == MAX_SOCKETS; i++)
+    {
+        if (sockets[i].recv != DRAIN) continue;
+        closesocket(sockets[i].id);
+        removeSocket(i);
+    }
+
     if (!addSocket(msgSocket, RECEIVE))
     {
         cout << "Too many connections, dropping." << endl;
         closesocket(msgSocket);
     }
+}
+
+// Read and drop input after the last response. Closing with unread input makes the system send a
+// reset, and the client can lose the response it was about to read.
+void drainMessage(int index)
+{
+    char trash[4096];
+    int bytesRecv = (int)recv(sockets[index].id, trash, sizeof(trash), 0);
+    if (bytesRecv > 0 || (bytesRecv == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK)) return;
+    closesocket(sockets[index].id);
+    removeSocket(index);
 }
 
 void receiveMessage(int index)
@@ -537,6 +605,11 @@ void receiveMessage(int index)
         cout << "recv() error: " << err << endl;
         closesocket(msgSocket);
         removeSocket(index);
+        return;
+    }
+    if (bytesRecv == 0 && sockets[index].send == SEND)
+    {
+        sockets[index].peerDone = true;   // no more requests, but it still waits for this response
         return;
     }
     if (bytesRecv == 0)
@@ -579,10 +652,11 @@ void sendMessage(int index)
     if (sockets[index].sendOffset >= buf.size())
     {
         // Done sending
-        if (sockets[index].closeAfterSend)
+        if (sockets[index].closeAfterSend && !sockets[index].peerDone)
         {
-            closesocket(msgSocket);
-            removeSocket(index);
+            shutdown(msgSocket, SHUT_WR);   // tells the client the response is complete
+            sockets[index].recv = DRAIN;
+            sockets[index].send = IDLE;
             return;
         }
         sockets[index].send = IDLE;
@@ -590,8 +664,15 @@ void sendMessage(int index)
         sockets[index].sendOffset = 0;
 
         // If there's still data in the recv buffer, handle it (pipelined requests)
-        if (sockets[index].recvLen > 0)
+        if (sockets[index].recvLen > 0 && !sockets[index].closeAfterSend)
             handleHttpRequest(index);
+
+        // The client has sent everything and nothing is left to answer
+        if (sockets[index].peerDone && sockets[index].send != SEND)
+        {
+            closesocket(msgSocket);
+            removeSocket(index);
+        }
     }
 }
 
@@ -657,7 +738,9 @@ int main(int argc, char* argv[])
 
         for (int i = 0; i < MAX_SOCKETS; i++)
         {
-            if (sockets[i].recv == LISTEN || sockets[i].recv == RECEIVE)
+            // Watch a client only while its buffer has room, or select() returns at once forever (100% CPU)
+            bool canRead = sockets[i].recv == RECEIVE && !sockets[i].peerDone && sockets[i].recvLen < BUFFER_SIZE - 1;
+            if (sockets[i].recv == LISTEN || sockets[i].recv == DRAIN || canRead)
                 FD_SET(sockets[i].id, &waitRecv);
             if (sockets[i].send == SEND)
                 FD_SET(sockets[i].id, &waitSend);
@@ -688,6 +771,7 @@ int main(int argc, char* argv[])
                 {
                 case LISTEN:  acceptConnection(i); break;
                 case RECEIVE: receiveMessage(i);   break;
+                case DRAIN:   drainMessage(i);     break;
                 }
             }
         }
