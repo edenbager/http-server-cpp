@@ -103,10 +103,10 @@ try:
 
     # Small mistakes were put into the server on purpose, one at a time. The checks above and in test_server.py
     # missed the ones below.
-    def ask(line, *headers, body=b""):
+    def ask(line, *headers, body=b"", timeout=1.0):
         """One request on its own connection: (status, headers, body)."""
         raw = "\r\n".join([line + " HTTP/1.1", "Host: x", *headers, "Connection: close", "", ""]).encode() + body
-        head, _, rest = talk(raw)[0].partition(b"\r\n\r\n")
+        head, _, rest = talk(raw, timeout=timeout)[0].partition(b"\r\n\r\n")
         return status(head), head.decode(), rest
 
     for name, text in (("page.v2.html", "default"), ("page.v2_he.html", "hebrew"), ("photo.jpeg", ""), ("app.js", ""), ("OLD.HTML", ""),
@@ -177,7 +177,7 @@ try:
     for name, size in (("limit.bin", limit), ("over.bin", limit + 1), ("huge.bin", 400_000_000), ("page.v2_fr.html", limit + 1)):
         with open(os.path.join(root, name), "wb") as f:
             f.truncate(size)   # takes no real disk space
-    code, _, rest = ask("GET /limit.bin")
+    code, _, rest = ask("GET /limit.bin", timeout=15)
     check("a file of exactly 32 MB is sent in full", code == 200 and len(rest) == limit)
     for name in ("over.bin", "huge.bin", "page.v2.html?lang=fr"):
         code, head, rest = ask("GET /" + name)
