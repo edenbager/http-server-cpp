@@ -172,6 +172,23 @@ try:
     _, head, rest = ask("HEAD /keep.html")
     check("HEAD sends the real Content-Length", "Content-Length: 7\r\n" in head + "\r\n" and rest == b"")
 
+    # Files are read into memory, so one that is too big is refused before reading it
+    limit = 32 * 1024 * 1024
+    for name, size in (("limit.bin", limit), ("over.bin", limit + 1), ("huge.bin", 400_000_000), ("page.v2_fr.html", limit + 1)):
+        with open(os.path.join(root, name), "wb") as f:
+            f.truncate(size)   # takes no real disk space
+    code, _, rest = ask("GET /limit.bin")
+    check("a file of exactly 32 MB is sent in full", code == 200 and len(rest) == limit)
+    for name in ("over.bin", "huge.bin", "page.v2.html?lang=fr"):
+        code, head, rest = ask("GET /" + name)
+        check(f"GET of a file over 32 MB -> 500 ({name})", code == 500 and b"too large" in rest)
+        check(f"HEAD gives the same headers ({name})", ask("HEAD /" + name) == (code, head, b""))
+    code, _, rest = ask("PUT /huge.bin", "Content-Length: 3", body=b"new")
+    check("PUT over a file that is too big to keep a copy of -> 500, and the file stays",
+          code == 500 and b"too large" in rest and os.path.getsize(os.path.join(root, "huge.bin")) == 400_000_000)
+    check("DELETE still removes it, and then PUT works", ask("DELETE /huge.bin")[0] == 200
+          and ask("PUT /huge.bin", "Content-Length: 3", body=b"new")[0] == 201)
+
     # Two slow clients at once, both refused with 413. One needs 8 seconds to upload and then reads the answer.
     # The other sends one byte every half second and never stops.
     slow, endless = (socket.create_connection(("127.0.0.1", 8080), timeout=1) for _ in range(2))

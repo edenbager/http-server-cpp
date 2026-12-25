@@ -51,6 +51,7 @@ using namespace std;
 const int HTTP_PORT     = 8080;
 const int MAX_SOCKETS   = 60;
 const int BUFFER_SIZE   = 64 * 1024;  // largest request (headers + body) we accept
+const long MAX_FILE     = 32L * 1024 * 1024;  // largest file we read: it is all held in memory
 const int TIMEOUT_SEC   = 120;        // close idle connections after 2 minutes
 const int DRAIN_SEC     = 5;          // after the last response, close a client that is silent this long
 const int DRAIN_MAX_SEC = 30;         // and close it after this long even if it keeps sending
@@ -117,12 +118,23 @@ bool isDirectory(const string& path)
 #endif
 }
 
-// Read a whole file. Returns false if it can't be opened (an empty file is fine).
-bool readFile(const string& path, string& content)
+// Read a whole file. Returns false if it can't be opened (an empty file is fine),
+// or if it is over MAX_FILE: then tooBig is true and nothing was read.
+bool readFile(const string& path, string& content, bool& tooBig)
 {
+    tooBig = false;
     if (isDirectory(path)) return false;
     ifstream f(path.c_str(), ios::binary);
     if (!f.is_open()) return false;
+    f.seekg(0, ios::end);
+    streamoff size = f.tellg();
+    if (size > MAX_FILE)
+    {
+        tooBig = true;
+        return false;
+    }
+    f.clear();
+    f.seekg(0);
     ostringstream ss;
     ss << f.rdbuf();
     content = ss.str();
@@ -394,7 +406,7 @@ void handleHttpRequest(int index)
         // otherwise the default page.
         map<string,string> params = parseQueryString(queryString);
         string fileContent, filePath;
-        bool found = false;
+        bool found = false, tooBig = false;
 
         if (params.count("lang"))
         {
@@ -407,16 +419,21 @@ void handleHttpRequest(int index)
                     ? path.substr(0, dot) + "_" + lang + path.substr(dot)
                     : path + "_" + lang;
                 filePath = toFilePath(localized);
-                found = readFile(filePath, fileContent);
+                found = readFile(filePath, fileContent, tooBig);
             }
         }
-        if (!found)
+        if (!found && !tooBig)
         {
             filePath = toFilePath(path);
-            found = readFile(filePath, fileContent);
+            found = readFile(filePath, fileContent, tooBig);
         }
 
-        if (!found)
+        if (tooBig)
+        {
+            response = buildResponse(500, "Internal Server Error", "text/plain",
+                                     "File too large to serve (over 32 MB)", false, !isHead, keepAlive);
+        }
+        else if (!found)
         {
             string errBody = "<html><body><h1>404 Not Found</h1></body></html>";
             response = buildResponse(404, "Not Found", "text/html; charset=utf-8", errBody, false, !isHead, keepAlive);
@@ -446,12 +463,19 @@ void handleHttpRequest(int index)
         {
             string filePath = toFilePath(path);
             string existing;
-            bool existed = readFile(filePath, existing);
+            bool tooBig;
+            bool existed = readFile(filePath, existing, tooBig);
             struct stat info;
             bool isNew = stat(filePath.c_str(), &info) != 0;
 
-            ofstream f(filePath.c_str(), ios::binary);
-            if (!f.is_open())
+            ofstream f;
+            if (!tooBig) f.open(filePath.c_str(), ios::binary);   // opening empties the file
+            if (tooBig)   // we couldn't put it back if the write failed
+            {
+                response = buildResponse(500, "Internal Server Error", "text/plain",
+                                         "Existing file too large to replace (over 32 MB), DELETE it first", false, true, keepAlive);
+            }
+            else if (!f.is_open())
             {
                 response = buildResponse(500, "Internal Server Error", "text/plain", "Could not write file", false, true, keepAlive);
             }
