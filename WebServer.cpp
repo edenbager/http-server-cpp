@@ -275,6 +275,13 @@ void queueResponse(int index, const string& response, bool closeAfter = false)
     sockets[index].send           = SEND;
 }
 
+// clear() alone keeps the memory, up to 32 MB per connection. Swapping with an empty string frees it.
+void freeSendBuffer(int index)
+{
+    string().swap(sockets[index].sendBuffer);
+    sockets[index].sendOffset = 0;
+}
+
 // ─── HTTP Request Handler ─────────────────────────────────────────────────────
 void handleHttpRequest(int index)
 {
@@ -575,7 +582,7 @@ void removeSocket(int index)
     sockets[index].recv = EMPTY;
     sockets[index].send = EMPTY;
     sockets[index].recvLen = 0;
-    sockets[index].sendBuffer.clear();
+    freeSendBuffer(index);
     socketsCount--;
 }
 
@@ -692,6 +699,7 @@ void sendMessage(int index)
     if (sockets[index].sendOffset >= buf.size())
     {
         // Done sending
+        freeSendBuffer(index);
         if (sockets[index].closeAfterSend && !sockets[index].peerDone)
         {
             shutdown(msgSocket, SHUT_WR);   // tells the client the response is complete
@@ -701,8 +709,6 @@ void sendMessage(int index)
             return;
         }
         sockets[index].send = IDLE;
-        sockets[index].sendBuffer.clear();
-        sockets[index].sendOffset = 0;
 
         // If there's still data in the recv buffer, handle it (pipelined requests)
         if (sockets[index].recvLen > 0 && !sockets[index].closeAfterSend)

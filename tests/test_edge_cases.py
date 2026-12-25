@@ -237,6 +237,23 @@ try:
         check(f"a client that never reads doesn't keep the CPU busy ({used}%)", used < 20)
         lazy.close()
 
+        # Ten clients at once get 20 MB each. One set stays connected, the other asked to close and doesn't.
+        for header in (b"", b"Connection: close\r\n"):
+            readers = [socket.create_connection(("127.0.0.1", 8080), timeout=5) for _ in range(10)]
+            for c in readers:
+                c.sendall(b"GET /big.bin HTTP/1.1\r\nHost: x\r\n" + header + b"\r\n")
+            for c in readers:
+                left = 20_000_000   # and a little more: the headers
+                while left > 0:
+                    left -= len(c.recv(1 << 20)) or left
+            time.sleep(0.3)
+            with open(f"/proc/{server.pid}/statm") as f:
+                used = int(f.read().split()[1]) * resource.getpagesize() // 1_000_000
+            name = "closing" if header else "open"
+            check(f"memory is given back after big answers, connections still {name} ({used} MB)", used < 60)
+            for c in readers:
+                c.close()
+
     server.kill()
     server.wait()
     server = start(preexec_fn=small_files_only)
