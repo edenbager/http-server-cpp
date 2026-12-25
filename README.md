@@ -61,10 +61,10 @@ Every connection has its own state (receive buffer, pending response, last activ
 python3 tests/test_server.py      # 27 passed, 0 failed
 ```
 
-`tests/test_edge_cases.py` starts its own server (stop the one above first) and makes 38 checks: things a normal client rarely does, and small mistakes that were put into the server on purpose to see if a test notices:
+`tests/test_edge_cases.py` starts its own server (stop the one above first) and makes 40 checks: things a normal client rarely does, and small mistakes that were put into the server on purpose to see if a test notices:
 
 ```
-python3 tests/test_edge_cases.py ./webserver      # 38 passed, 0 failed
+python3 tests/test_edge_cases.py ./webserver      # 40 passed, 0 failed
 ```
 
 `docs/` has Wireshark captures of the GET and POST exchanges from the original submission.

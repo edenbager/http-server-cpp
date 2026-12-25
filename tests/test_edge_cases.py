@@ -156,6 +156,22 @@ try:
     got = sum(status(talk(upload)[0]) == 413 for _ in range(5))
     check(f"a client that uploads too much can read the 413 ({got} of 5)", got == 5)
 
+    # The check above can pass even if the server closes at once. Sending in pieces, it can't.
+    with socket.create_connection(("127.0.0.1", 8080), timeout=1) as s:
+        reply = b""
+        try:
+            s.sendall(upload[:100_000])
+            for i in range(1, 6):
+                time.sleep(0.1)
+                s.sendall(upload[i * 100_000:(i + 1) * 100_000])
+            reply = s.recv(65536)
+        except OSError:
+            pass
+        check("a client that uploads too much in pieces can read the 413", status(reply) == 413)
+
+    _, head, rest = ask("HEAD /keep.html")
+    check("HEAD sends the real Content-Length", "Content-Length: 7\r\n" in head + "\r\n" and rest == b"")
+
     if os.path.exists(f"/proc/{server.pid}/stat"):   # Linux only
         def cpu_ticks():
             with open(f"/proc/{server.pid}/stat") as f:
