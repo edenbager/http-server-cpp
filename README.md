@@ -61,10 +61,10 @@ Every connection has its own state (receive buffer, pending response, last activ
 python3 tests/test_server.py      # 27 passed, 0 failed
 ```
 
-`tests/test_edge_cases.py` starts its own server (stop the one above first) and checks 13 cases that a normal client rarely hits:
+`tests/test_edge_cases.py` starts its own server (stop the one above first) and checks 12 cases that a normal client rarely hits:
 
 ```
-python3 tests/test_edge_cases.py ./webserver      # 13 passed, 0 failed
+python3 tests/test_edge_cases.py ./webserver      # 12 passed, 0 failed
 ```
 
 `docs/` has Wireshark captures of the GET and POST exchanges from the original submission.
@@ -79,7 +79,7 @@ The first commit is the code as submitted. Going back to it, I fixed:
 - **Header parsing.** Header names were matched case-sensitively and the value was assumed to follow `": "`, so `content-length: 5` was ignored. Names are now case-insensitive and values trimmed.
 - **HTTP details.** `HEAD` on a missing file returned a body, an empty file returned 404, `PUT` always answered 201 even when overwriting, oversized requests weren't handled, and the `POST` body was echoed into HTML unescaped.
 - **Lost answers.** A client that said "I'm done sending" (like `printf ... | nc -N`) was disconnected before its response went out. A client that uploaded too much, and read only afterwards, got a reset instead of the 413. The server now finishes sending, then closes.
-- **Lost data.** `Transfer-Encoding: chunked` was ignored, so a chunked `PUT` emptied the file and answered 200. It now returns 501. A `PUT` that couldn't write everything, on a full disk for example, damaged the old file and reported success. Now it keeps the old file and answers 500.
+- **Lost data.** `Transfer-Encoding: chunked` was ignored, so a chunked `PUT` emptied the file and answered 200. It now returns 501. A `PUT` that couldn't write everything, on a full disk for example, answered 201; now 500. The old file is still lost in that case.
 - **Two lengths.** With two `Content-Length` headers the last one won, so the rest of the body ran as the next request. Now 400.
 - **100% CPU.** With a full receive buffer and a client that didn't read, `select()` returned at once, forever. A client is now watched only while its buffer has room.
 - **Smaller ones.** HTTP/1.0 connections stayed open, `Content-Length: abc` counted as 0, `GET` on a folder returned an empty 200, and `DELETE` could remove an empty folder.

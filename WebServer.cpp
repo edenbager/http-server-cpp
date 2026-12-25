@@ -16,7 +16,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <filesystem>
 
 #ifdef _WIN32
     #define WIN32_LEAN_AND_MEAN
@@ -445,9 +444,7 @@ void handleHttpRequest(int index)
             string existing;
             bool existed = readFile(filePath, existing);
 
-            // Write a new file beside the old one and swap at the end, so a failed upload keeps the old file
-            string tempPath = filePath + ".uploading";
-            ofstream f(tempPath.c_str(), ios::binary);
+            ofstream f(filePath.c_str(), ios::binary);
             if (!f.is_open())
             {
                 response = buildResponse(500, "Internal Server Error", "text/plain", "Could not write file", false, true, keepAlive);
@@ -456,13 +453,8 @@ void handleHttpRequest(int index)
             {
                 f.write(body.c_str(), body.size());
                 f.close();
-                error_code error;
-                if (f) filesystem::rename(tempPath, filePath, error);
-                if (!f || error)   // a full disk, for example
-                {
-                    remove(tempPath.c_str());
+                if (!f)   // a full disk, for example
                     response = buildResponse(500, "Internal Server Error", "text/plain", "Could not write file", false, true, keepAlive);
-                }
                 else response = existed
                     ? buildResponse(200, "OK", "text/plain", "File updated", false, true, keepAlive)
                     : buildResponse(201, "Created", "text/plain", "File created", false, true, keepAlive);
