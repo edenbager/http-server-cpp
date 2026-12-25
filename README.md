@@ -10,7 +10,7 @@ A small HTTP/1.1 web server in C++, written from scratch on raw sockets. It serv
 
 - **Methods:** `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `OPTIONS`, `TRACE`
 - **Languages:** `GET /index.html?lang=he|en|fr` serves `index_he.html` etc., and falls back to the default page if that version doesn't exist
-- **Many clients, one thread:** up to 60 open connections, no threads, no blocking calls
+- **Many clients, one thread:** up to 59 clients at a time (60 sockets, one of them listens), no threads, no blocking calls
 - **Keep-alive and pipelining:** several requests on one connection are answered in order
 - **Idle timeout:** a connection that sends nothing for 2 minutes is closed
 - `POST` prints the body to the server console. `PUT` creates or overwrites a file, `DELETE` removes it
@@ -61,6 +61,12 @@ Every connection has its own state (receive buffer, pending response, last activ
 python3 tests/test_server.py      # 27 passed, 0 failed
 ```
 
+`tests/test_edge_cases.py` starts its own server (stop the one above first) and checks 11 cases that a normal client rarely hits:
+
+```
+python3 tests/test_edge_cases.py ./webserver      # 11 passed, 0 failed
+```
+
 `docs/` has Wireshark captures of the GET and POST exchanges from the original submission.
 
 ## Fixes after submission
@@ -72,11 +78,17 @@ The first commit is the code as submitted. Going back to it, I fixed:
 - **Pipelining bug.** A second request arriving while the first response was still being sent overwrote that response. Requests now wait their turn.
 - **Header parsing.** Header names were matched case-sensitively and the value was assumed to follow `": "`, so `content-length: 5` was ignored. Names are now case-insensitive and values trimmed.
 - **HTTP details.** `HEAD` on a missing file returned a body, an empty file returned 404, `PUT` always answered 201 even when overwriting, oversized requests weren't handled, and the `POST` body was echoed into HTML unescaped.
+- **Lost answers.** A client that said "I'm done sending" (like `printf ... | nc -N`) was disconnected before its response went out. A client that uploaded too much, and read only afterwards, got a reset instead of the 413. The server now finishes sending, then closes.
+- **Lost data.** `Transfer-Encoding: chunked` was ignored, so a chunked `PUT` emptied the file and answered 200. It now returns 501. A `PUT` that couldn't write everything, on a full disk for example, answered 201; now 500.
+- **Two lengths.** With two `Content-Length` headers the last one won, so the rest of the body ran as the next request. Now 400.
+- **100% CPU.** With a full receive buffer and a client that didn't read, `select()` returned at once, forever. A client is now watched only while its buffer has room.
+- **Smaller ones.** HTTP/1.0 connections stayed open, `Content-Length: abc` counted as 0, `GET` on a folder returned an empty 200, and `DELETE` could remove an empty folder.
 - **Cross-platform build.** The code used Winsock only. A small compatibility layer lets the same file build with POSIX sockets on macOS and Linux.
 
 ## What I'd improve
 
 - **Use `poll()` / `epoll` / `kqueue`** instead of `select()`, which is capped by `FD_SETSIZE` and scans every socket on each call.
 - **Stream large files** in chunks instead of loading the whole file into memory.
+- **Chunked request bodies**, which are refused for now.
 - **URL decoding** (`%20` and friends) and `Content-Type` detection by content, not only by extension.
 - **Split the file** into connection handling, HTTP parsing and request handlers, and unit-test the parser on its own.
