@@ -52,7 +52,8 @@ const int HTTP_PORT     = 8080;
 const int MAX_SOCKETS   = 60;
 const int BUFFER_SIZE   = 64 * 1024;  // largest request (headers + body) we accept
 const int TIMEOUT_SEC   = 120;        // close idle connections after 2 minutes
-const int DRAIN_SEC     = 5;          // after the last response, how long to wait for the client to close
+const int DRAIN_SEC     = 5;          // after the last response, close a client that is silent this long
+const int DRAIN_MAX_SEC = 30;         // and close it after this long even if it keeps sending
 string rootDir          = "www";      // folder the files are served from (argv[1] overrides)
 
 // Socket states
@@ -76,6 +77,7 @@ struct SocketState
     bool    closeAfterSend;
     bool    peerDone;                   // the client finished sending, but may still be reading
     time_t  lastActivity;
+    time_t  drainStart;                 // when the last response was fully sent
 };
 
 SocketState sockets[MAX_SOCKETS];
@@ -510,7 +512,8 @@ void checkTimeouts()
         if (sockets[i].recv == RECEIVE || sockets[i].recv == DRAIN)
         {
             int limit = (sockets[i].recv == DRAIN) ? DRAIN_SEC : TIMEOUT_SEC;
-            if (difftime(now, sockets[i].lastActivity) > limit)
+            bool drainedTooLong = sockets[i].recv == DRAIN && difftime(now, sockets[i].drainStart) > DRAIN_MAX_SEC;
+            if (difftime(now, sockets[i].lastActivity) > limit || drainedTooLong)
             {
                 cout << "Closing idle connection (socket " << i << ")" << endl;
                 closesocket(sockets[i].id);
@@ -592,7 +595,12 @@ void drainMessage(int index)
 {
     char trash[4096];
     int bytesRecv = (int)recv(sockets[index].id, trash, sizeof(trash), 0);
-    if (bytesRecv > 0 || (bytesRecv == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK)) return;
+    if (bytesRecv > 0)
+    {
+        sockets[index].lastActivity = time(NULL);   // still uploading: closing now would lose the response
+        return;
+    }
+    if (bytesRecv == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) return;
     closesocket(sockets[index].id);
     removeSocket(index);
 }
@@ -664,6 +672,7 @@ void sendMessage(int index)
         {
             shutdown(msgSocket, SHUT_WR);   // tells the client the response is complete
             sockets[index].recv = DRAIN;
+            sockets[index].drainStart = time(NULL);
             sockets[index].send = IDLE;
             return;
         }

@@ -172,6 +172,34 @@ try:
     _, head, rest = ask("HEAD /keep.html")
     check("HEAD sends the real Content-Length", "Content-Length: 7\r\n" in head + "\r\n" and rest == b"")
 
+    # Two slow clients at once, both refused with 413. One needs 8 seconds to upload and then reads the answer.
+    # The other sends one byte every half second and never stops.
+    slow, endless = (socket.create_connection(("127.0.0.1", 8080), timeout=1) for _ in range(2))
+    for c in (slow, endless):
+        c.sendall(upload[:1000])
+    started = time.time()
+    reply, held = b"", None
+    slow_open = True
+    while time.time() - started < 45 and held is None:
+        time.sleep(0.5)
+        try:
+            endless.sendall(b"x")
+        except OSError:
+            held = time.time() - started
+        if slow_open:
+            try:
+                slow.sendall(b"x" * 100_000)
+                if time.time() - started > 8:
+                    reply = slow.recv(65536)
+                    slow_open = False
+            except OSError:
+                slow_open = False
+    check("an upload that takes 8 seconds still gets its 413", status(reply) == 413)
+    check(f"a client that never stops sending is closed after about 30 seconds ({held and round(held)})",
+          held is not None and 25 < held < 40)
+    slow.close()
+    endless.close()
+
     if os.path.exists(f"/proc/{server.pid}/stat"):   # Linux only
         def cpu_ticks():
             with open(f"/proc/{server.pid}/stat") as f:

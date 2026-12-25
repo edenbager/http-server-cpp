@@ -61,10 +61,10 @@ Every connection has its own state (receive buffer, pending response, last activ
 python3 tests/test_server.py      # 27 passed, 0 failed
 ```
 
-`tests/test_edge_cases.py` starts its own server (stop the one above first) and makes 40 checks: things a normal client rarely does, and small mistakes that were put into the server on purpose to see if a test notices:
+`tests/test_edge_cases.py` starts its own server (stop the one above first) and makes 42 checks in about 45 seconds: things a normal client rarely does, and small mistakes that were put into the server on purpose to see if a test notices:
 
 ```
-python3 tests/test_edge_cases.py ./webserver      # 40 passed, 0 failed
+python3 tests/test_edge_cases.py ./webserver      # 42 passed, 0 failed
 ```
 
 `docs/` has Wireshark captures of the GET and POST exchanges from the original submission.
@@ -78,7 +78,7 @@ The first commit is the code as submitted. Going back to it, I fixed:
 - **Pipelining bug.** A second request arriving while the first response was still being sent overwrote that response. Requests now wait their turn.
 - **Header parsing.** Header names were matched case-sensitively and the value was assumed to follow `": "`, so `content-length: 5` was ignored. Names are now case-insensitive and values trimmed.
 - **HTTP details.** `HEAD` on a missing file returned a body, an empty file returned 404, `PUT` always answered 201 even when overwriting, oversized requests weren't handled, and the `POST` body was echoed into HTML unescaped. Later: an error answer to `HEAD` still had a body, `PAGE.HTML` was sent as a download, and the `POST` page didn't say it is UTF-8.
-- **Lost answers.** A client that said "I'm done sending" (like `printf ... | nc -N`) was disconnected before its response went out. A client that uploaded too much, and read only afterwards, got a reset instead of the 413. The server now finishes sending, then closes.
+- **Lost answers.** A client that said "I'm done sending" (like `printf ... | nc -N`) was disconnected before its response went out. A client that uploaded too much, and read only afterwards, got a reset instead of the 413. The server now finishes sending, then waits for the client to finish too: until it is silent for about 5 seconds, or for about 30 seconds in all.
 - **Lost data.** `Transfer-Encoding: chunked` was ignored, so a chunked `PUT` emptied the file and answered 200. It now returns 501. A `PUT` that couldn't write everything, on a full disk for example, answered 201; now 500. The server writes back the old content it had read, and removes a new half file.
 - **Two lengths.** With two `Content-Length` headers the last one won, so the rest of the body ran as the next request. Now 400.
 - **100% CPU.** With a full receive buffer and a client that didn't read, `select()` returned at once, forever. A client is now watched only while its buffer has room.
