@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <sys/stat.h>
 
 #ifdef _WIN32
     #define WIN32_LEAN_AND_MEAN
@@ -35,7 +36,6 @@
     #include <fcntl.h>
     #include <errno.h>
     #include <signal.h>
-    #include <sys/stat.h>
     typedef int SOCKET;
     const SOCKET INVALID_SOCKET = -1;
     const int SOCKET_ERROR = -1;
@@ -269,6 +269,8 @@ void handleHttpRequest(int index)
 
     string raw(sockets[index].recvBuffer, sockets[index].recvLen);
 
+    bool isHead = raw.compare(0, 5, "HEAD ") == 0;   // the answer to HEAD never has a body, also when it is an error
+
     // We need at least the end of headers (\r\n\r\n)
     size_t headerEnd = raw.find("\r\n\r\n");
     if (headerEnd == string::npos)
@@ -276,7 +278,7 @@ void handleHttpRequest(int index)
         if (sockets[index].recvLen >= BUFFER_SIZE - 1)
         {
             queueResponse(index, buildResponse(431, "Request Header Fields Too Large",
-                                               "text/plain", "Request headers too large", false, true, false), true);
+                                               "text/plain", "Request headers too large", false, !isHead, false), true);
             sockets[index].recvLen = 0;
         }
         return;   // not complete yet
@@ -289,7 +291,7 @@ void handleHttpRequest(int index)
     string method, path, queryString, version;
     if (!parseRequestLine(requestLine, method, path, queryString, version))
     {
-        queueResponse(index, buildResponse(400, "Bad Request", "text/plain", "400 Bad Request", false, true, false), true);
+        queueResponse(index, buildResponse(400, "Bad Request", "text/plain", "400 Bad Request", false, !isHead, false), true);
         sockets[index].recvLen = 0;
         return;
     }
@@ -314,8 +316,6 @@ void handleHttpRequest(int index)
             }
         }
     }
-
-    bool isHead = (method == "HEAD");   // the answer to HEAD never has a body, also when it is an error
 
     // Chunked bodies aren't supported. Ignoring the header made a chunked PUT empty the file and answer 200.
     if (headers.count("transfer-encoding"))

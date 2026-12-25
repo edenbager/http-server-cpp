@@ -109,7 +109,7 @@ try:
         head, _, rest = talk(raw)[0].partition(b"\r\n\r\n")
         return status(head), head.decode(), rest
 
-    for name, text in (("page.v2.html", "default"), ("page.v2_he.html", "hebrew"), ("photo.jpeg", ""), ("OLD.HTML", ""),
+    for name, text in (("page.v2.html", "default"), ("page.v2_he.html", "hebrew"), ("photo.jpeg", ""), ("app.js", ""), ("OLD.HTML", ""),
                        ("v1.0/readme", "default"), ("v1.0/readme_he", "hebrew")):
         os.makedirs(os.path.dirname(os.path.join(root, name)), exist_ok=True)
         with open(os.path.join(root, name), "w") as f:
@@ -124,9 +124,15 @@ try:
     check("the POST page says it is UTF-8", "charset=utf-8" in ask("POST /", "Content-Length: 2", body=b"hi")[1])
     check("a tab before a header value is fine", ask("POST /", "Content-Length:\t5", body=b"hello")[0] == 200)
     for line, header in (("HEAD /../x", "A: b"), ("HEAD /", "Content-Length: abc"), ("HEAD /", "Content-Length: 99999"),
-                         ("HEAD /", "Transfer-Encoding: chunked")):
+                         ("HEAD /", "Transfer-Encoding: chunked"), ("HEAD", "A: b"), ("HEAD /", "A: " + "x" * 70_000)):
         code, _, rest = ask(line, header)
-        check(f"a HEAD error has no body ({line}, {header})", code >= 400 and rest == b"")
+        check(f"a HEAD error has no body ({line}, {header[:30]})", code >= 400 and rest == b"")
+    check("the server knows a script file", "Content-Type: application/javascript" in ask("GET /app.js")[1])
+    reply, closed = talk(b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+    check("HTTP/1.0 with keep-alive stays open", status(reply) == 200 and not closed)
+    hidden = b"DELETE /keep.html HTTP/1.1\r\n\r\n"
+    reply, _ = talk(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(hidden) + hidden)
+    check("a body that looks like a request is not run", reply.count(b"HTTP/1.1 ") == 1)
     trace = b"TRACE / HTTP/1.1\r\nHost: x\r\n\r\n"
     check("TRACE sends back the exact request", talk(trace)[0].endswith(b"\r\n\r\n" + trace))
     reply, closed = talk(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: Close\r\n\r\n")
