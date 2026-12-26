@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <sys/stat.h>
 
 #ifdef _WIN32
     #define WIN32_LEAN_AND_MEAN
@@ -35,7 +36,6 @@
     #include <fcntl.h>
     #include <errno.h>
     #include <signal.h>
-    #include <sys/stat.h>
     typedef int SOCKET;
     const SOCKET INVALID_SOCKET = -1;
     const int SOCKET_ERROR = -1;
@@ -51,8 +51,10 @@ using namespace std;
 const int HTTP_PORT     = 8080;
 const int MAX_SOCKETS   = 60;
 const int BUFFER_SIZE   = 64 * 1024;  // largest request (headers + body) we accept
+const long MAX_FILE     = 32L * 1024 * 1024;  // largest file we read: it is all held in memory
 const int TIMEOUT_SEC   = 120;        // close idle connections after 2 minutes
-const int DRAIN_SEC     = 5;          // after the last response, how long to wait for the client to close
+const int DRAIN_SEC     = 5;          // after the last response, close a client that is silent this long
+const int DRAIN_MAX_SEC = 30;         // and close it after this long even if it keeps sending
 string rootDir          = "www";      // folder the files are served from (argv[1] overrides)
 
 // Socket states
@@ -76,6 +78,7 @@ struct SocketState
     bool    closeAfterSend;
     bool    peerDone;                   // the client finished sending, but may still be reading
     time_t  lastActivity;
+    time_t  drainStart;                 // when the last response was fully sent
 };
 
 SocketState sockets[MAX_SOCKETS];
@@ -104,23 +107,35 @@ bool setNonBlocking(SOCKET s)
 #endif
 }
 
-// On Linux a folder opens like a file and remove() deletes it when empty, so check first
-bool isDirectory(const string& path)
+// True for a folder, a named pipe or a device. On Linux and macOS a folder opens like a file and remove()
+// deletes it when empty, and opening a pipe can wait forever, so check first.
+bool isSpecialFile(const string& path)
 {
 #ifdef _WIN32
-    return false;   // Windows refuses both by itself
+    return false;   // Windows refuses to open or remove a folder by itself
 #else
     struct stat info;
-    return stat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode);
+    return stat(path.c_str(), &info) == 0 && !S_ISREG(info.st_mode);
 #endif
 }
 
-// Read a whole file. Returns false if it can't be opened (an empty file is fine).
-bool readFile(const string& path, string& content)
+// Read a whole file. Returns false if it can't be opened (an empty file is fine),
+// or if it is over MAX_FILE: then tooBig is true and nothing was read.
+bool readFile(const string& path, string& content, bool& tooBig)
 {
-    if (isDirectory(path)) return false;
+    tooBig = false;
+    if (isSpecialFile(path)) return false;
     ifstream f(path.c_str(), ios::binary);
     if (!f.is_open()) return false;
+    f.seekg(0, ios::end);
+    streamoff size = f.tellg();
+    if (size > MAX_FILE)
+    {
+        tooBig = true;
+        return false;
+    }
+    f.clear();
+    f.seekg(0);
     ostringstream ss;
     ss << f.rdbuf();
     content = ss.str();
@@ -132,9 +147,16 @@ bool endsWith(const string& s, const string& suffix)
     return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-// Guess Content-Type from file extension
-string getContentType(const string& path)
+string toLower(string s)
 {
+    transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)tolower(c); });
+    return s;
+}
+
+// Guess Content-Type from file extension
+string getContentType(const string& fileName)
+{
+    string path = toLower(fileName);   // PAGE.HTML is a page too
     if (endsWith(path, ".html") || endsWith(path, ".htm")) return "text/html; charset=utf-8";
     if (endsWith(path, ".txt"))  return "text/plain; charset=utf-8";
     if (endsWith(path, ".jpg") || endsWith(path, ".jpeg")) return "image/jpeg";
@@ -142,12 +164,6 @@ string getContentType(const string& path)
     if (endsWith(path, ".css"))  return "text/css";
     if (endsWith(path, ".js"))   return "application/javascript";
     return "application/octet-stream";
-}
-
-string toLower(string s)
-{
-    transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)tolower(c); });
-    return s;
 }
 
 string trim(const string& s)
@@ -260,6 +276,13 @@ void queueResponse(int index, const string& response, bool closeAfter = false)
     sockets[index].send           = SEND;
 }
 
+// clear() alone keeps the memory, up to 32 MB per connection. Swapping with an empty string frees it.
+void freeSendBuffer(int index)
+{
+    string().swap(sockets[index].sendBuffer);
+    sockets[index].sendOffset = 0;
+}
+
 // ─── HTTP Request Handler ─────────────────────────────────────────────────────
 void handleHttpRequest(int index)
 {
@@ -268,6 +291,8 @@ void handleHttpRequest(int index)
 
     string raw(sockets[index].recvBuffer, sockets[index].recvLen);
 
+    bool isHead = raw.compare(0, 5, "HEAD ") == 0;   // the answer to HEAD never has a body, also when it is an error
+
     // We need at least the end of headers (\r\n\r\n)
     size_t headerEnd = raw.find("\r\n\r\n");
     if (headerEnd == string::npos)
@@ -275,7 +300,7 @@ void handleHttpRequest(int index)
         if (sockets[index].recvLen >= BUFFER_SIZE - 1)
         {
             queueResponse(index, buildResponse(431, "Request Header Fields Too Large",
-                                               "text/plain", "Request headers too large", false, true, false), true);
+                                               "text/plain", "Request headers too large", false, !isHead, false), true);
             sockets[index].recvLen = 0;
         }
         return;   // not complete yet
@@ -288,7 +313,7 @@ void handleHttpRequest(int index)
     string method, path, queryString, version;
     if (!parseRequestLine(requestLine, method, path, queryString, version))
     {
-        queueResponse(index, buildResponse(400, "Bad Request", "text/plain", "400 Bad Request", false, true, false), true);
+        queueResponse(index, buildResponse(400, "Bad Request", "text/plain", "400 Bad Request", false, !isHead, false), true);
         sockets[index].recvLen = 0;
         return;
     }
@@ -318,7 +343,7 @@ void handleHttpRequest(int index)
     if (headers.count("transfer-encoding"))
     {
         queueResponse(index, buildResponse(501, "Not Implemented", "text/plain",
-                                           "Transfer-Encoding not supported", false, true, false), true);
+                                           "Transfer-Encoding not supported", false, !isHead, false), true);
         sockets[index].recvLen = 0;
         return;
     }
@@ -332,7 +357,7 @@ void handleHttpRequest(int index)
         if (twoLengths || value.empty() || value.find_first_not_of("0123456789") != string::npos)
         {
             queueResponse(index, buildResponse(400, "Bad Request", "text/plain",
-                                               "Invalid Content-Length", false, true, false), true);
+                                               "Invalid Content-Length", false, !isHead, false), true);
             sockets[index].recvLen = 0;
             return;
         }
@@ -341,7 +366,7 @@ void handleHttpRequest(int index)
     if (contentLength < 0 || headerEnd + 4 + contentLength > (size_t)BUFFER_SIZE - 1)
     {
         queueResponse(index, buildResponse(413, "Payload Too Large", "text/plain",
-                                           "Request body too large", false, true, false), true);
+                                           "Request body too large", false, !isHead, false), true);
         sockets[index].recvLen = 0;
         return;
     }
@@ -377,13 +402,11 @@ void handleHttpRequest(int index)
     else if (!isSafePath(path))
     {
         response = buildResponse(400, "Bad Request", "text/plain", "Invalid path",
-                                 false, method != "HEAD", keepAlive);
+                                 false, !isHead, keepAlive);
     }
     // ── GET / HEAD ───────────────────────────────────────────────────────────
     else if (method == "GET" || method == "HEAD")
     {
-        bool isHead = (method == "HEAD");
-
         // Default file
         if (path == "/") path = "/index.html";
 
@@ -391,7 +414,7 @@ void handleHttpRequest(int index)
         // otherwise the default page.
         map<string,string> params = parseQueryString(queryString);
         string fileContent, filePath;
-        bool found = false;
+        bool found = false, tooBig = false;
 
         if (params.count("lang"))
         {
@@ -399,23 +422,29 @@ void handleHttpRequest(int index)
             if (lang == "he" || lang == "en" || lang == "fr")
             {
                 size_t dot = path.rfind('.');
+                if (dot != string::npos && dot < path.rfind('/')) dot = string::npos;   // the dot of a folder: /v1.0/readme
                 string localized = (dot != string::npos)
                     ? path.substr(0, dot) + "_" + lang + path.substr(dot)
                     : path + "_" + lang;
                 filePath = toFilePath(localized);
-                found = readFile(filePath, fileContent);
+                found = readFile(filePath, fileContent, tooBig);
             }
         }
-        if (!found)
+        if (!found && !tooBig)
         {
             filePath = toFilePath(path);
-            found = readFile(filePath, fileContent);
+            found = readFile(filePath, fileContent, tooBig);
         }
 
-        if (!found)
+        if (tooBig)
+        {
+            response = buildResponse(500, "Internal Server Error", "text/plain",
+                                     "File too large to serve (over 32 MB)", false, !isHead, keepAlive);
+        }
+        else if (!found)
         {
             string errBody = "<html><body><h1>404 Not Found</h1></body></html>";
-            response = buildResponse(404, "Not Found", "text/html", errBody, false, !isHead, keepAlive);
+            response = buildResponse(404, "Not Found", "text/html; charset=utf-8", errBody, false, !isHead, keepAlive);
         }
         else
         {
@@ -429,7 +458,7 @@ void handleHttpRequest(int index)
         // Print received strings/phrases to console
         cout << "POST body received: " << body << endl;
         string respBody = "<html><body><h1>POST received</h1><p>" + htmlEscape(body) + "</p></body></html>";
-        response = buildResponse(200, "OK", "text/html", respBody, false, true, keepAlive);
+        response = buildResponse(200, "OK", "text/html; charset=utf-8", respBody, false, true, keepAlive);
     }
     // ── PUT ──────────────────────────────────────────────────────────────────
     else if (method == "PUT")
@@ -442,10 +471,19 @@ void handleHttpRequest(int index)
         {
             string filePath = toFilePath(path);
             string existing;
-            bool existed = readFile(filePath, existing);
+            bool tooBig;
+            bool existed = readFile(filePath, existing, tooBig);
+            struct stat info;
+            bool isNew = stat(filePath.c_str(), &info) != 0;
 
-            ofstream f(filePath.c_str(), ios::binary);
-            if (!f.is_open())
+            ofstream f;
+            if (!tooBig && !isSpecialFile(filePath)) f.open(filePath.c_str(), ios::binary);   // opening empties the file
+            if (tooBig)   // we couldn't put it back if the write failed
+            {
+                response = buildResponse(500, "Internal Server Error", "text/plain",
+                                         "Existing file too large to replace (over 32 MB), DELETE it first", false, true, keepAlive);
+            }
+            else if (!f.is_open())
             {
                 response = buildResponse(500, "Internal Server Error", "text/plain", "Could not write file", false, true, keepAlive);
             }
@@ -453,8 +491,12 @@ void handleHttpRequest(int index)
             {
                 f.write(body.c_str(), body.size());
                 f.close();
-                if (!f)   // a full disk, for example
+                if (!f)   // a full disk, for example: put the old text back, or remove the half file
+                {
+                    if (existed) ofstream(filePath.c_str(), ios::binary) << existing;
+                    else if (isNew) remove(filePath.c_str());
                     response = buildResponse(500, "Internal Server Error", "text/plain", "Could not write file", false, true, keepAlive);
+                }
                 else response = existed
                     ? buildResponse(200, "OK", "text/plain", "File updated", false, true, keepAlive)
                     : buildResponse(201, "Created", "text/plain", "File created", false, true, keepAlive);
@@ -465,7 +507,7 @@ void handleHttpRequest(int index)
     else if (method == "DELETE")
     {
         string filePath = toFilePath(path);
-        if (!isDirectory(filePath) && remove(filePath.c_str()) == 0)
+        if (!isSpecialFile(filePath) && remove(filePath.c_str()) == 0)
             response = buildResponse(200, "OK", "text/plain", "File deleted", false, true, keepAlive);
         else
             response = buildResponse(404, "Not Found", "text/plain", "File not found", false, true, keepAlive);
@@ -502,7 +544,8 @@ void checkTimeouts()
         if (sockets[i].recv == RECEIVE || sockets[i].recv == DRAIN)
         {
             int limit = (sockets[i].recv == DRAIN) ? DRAIN_SEC : TIMEOUT_SEC;
-            if (difftime(now, sockets[i].lastActivity) > limit)
+            bool drainedTooLong = sockets[i].recv == DRAIN && difftime(now, sockets[i].drainStart) > DRAIN_MAX_SEC;
+            if (difftime(now, sockets[i].lastActivity) > limit || drainedTooLong)
             {
                 cout << "Closing idle connection (socket " << i << ")" << endl;
                 closesocket(sockets[i].id);
@@ -540,7 +583,7 @@ void removeSocket(int index)
     sockets[index].recv = EMPTY;
     sockets[index].send = EMPTY;
     sockets[index].recvLen = 0;
-    sockets[index].sendBuffer.clear();
+    freeSendBuffer(index);
     socketsCount--;
 }
 
@@ -584,7 +627,12 @@ void drainMessage(int index)
 {
     char trash[4096];
     int bytesRecv = (int)recv(sockets[index].id, trash, sizeof(trash), 0);
-    if (bytesRecv > 0 || (bytesRecv == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK)) return;
+    if (bytesRecv > 0)
+    {
+        sockets[index].lastActivity = time(NULL);   // still uploading: closing now would lose the response
+        return;
+    }
+    if (bytesRecv == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) return;
     closesocket(sockets[index].id);
     removeSocket(index);
 }
@@ -652,16 +700,16 @@ void sendMessage(int index)
     if (sockets[index].sendOffset >= buf.size())
     {
         // Done sending
+        freeSendBuffer(index);
         if (sockets[index].closeAfterSend && !sockets[index].peerDone)
         {
             shutdown(msgSocket, SHUT_WR);   // tells the client the response is complete
             sockets[index].recv = DRAIN;
+            sockets[index].drainStart = time(NULL);
             sockets[index].send = IDLE;
             return;
         }
         sockets[index].send = IDLE;
-        sockets[index].sendBuffer.clear();
-        sockets[index].sendOffset = 0;
 
         // If there's still data in the recv buffer, handle it (pipelined requests)
         if (sockets[index].recvLen > 0 && !sockets[index].closeAfterSend)
